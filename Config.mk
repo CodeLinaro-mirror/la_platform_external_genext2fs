@@ -4,6 +4,7 @@
 # $(4): if true, add journal
 # $(5): num_block
 # $(6): block_size
+# $(8): max online resize limit
 define build-userimage-ext2-target
 	@mkdir -p $(dir $(2))
 	$(hide) if [ $(6) -gt 1023 ]; then block_size=$(6); else block_size=1024; fi; \
@@ -14,8 +15,9 @@ define build-userimage-ext2-target
 	if [ $(7) ]; then extra_inodes=$(7); else extra_inodes=500; fi; \
 	num_inodes=`find $(1) | wc -l` ; num_inodes=`expr $$num_inodes + $$extra_inodes`; \
 	if [ $(5) ]; then num_blocks=$(5); fi; \
-	echo "Generating "$(2)" - block_size="$$block_size", num_blocks="$$num_blocks;\
-	$(MKEXT2IMG) -a -t -S -d $(1) -b $$num_blocks -s $$block_size -N $$num_inodes -m 0 $(2)
+	if [ $(8) ]; then max_online_resize=$(8); else max_online_resize=0; fi; \
+	echo "Generating "$(2)" - block_size="$$block_size", num_blocks="$$num_blocks", max_online_resize="$$max_online_resize;\
+	$(MKEXT2IMG) -a -t -S -d $(1) -R $$max_online_resize -b $$num_blocks -s $$block_size -N $$num_inodes -m 0 $(2)
 	$(if $(strip $(3)),\
 		$(hide) $(TUNE2FS) -L $(strip $(3)) $(2))
 	$(if $(strip $(4)),\

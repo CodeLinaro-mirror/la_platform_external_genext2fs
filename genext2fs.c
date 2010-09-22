@@ -60,6 +60,9 @@
 // 	22 Sep 2010	Added sparse_super feature              manasa@quicinc.com
 // 			(option -S)
 // 			Copyright (c) 2010, Code Aurora Forum. All rights reserved.
+// 	22 Sep 2010	Added resize_inode feature for          manasa@quicinc.com
+// 			online resizing(option -R)
+// 			Copyright (c) 2010, Code Aurora Forum. All rights reserved.
 
 
 #include <config.h>
@@ -161,9 +164,15 @@ struct stats {
 	unsigned long ninodes;
 };
 
-// block size
+/*
+ * Revision levels
+ */
+#define EXT2_GOOD_OLD_REV   0   /* The good old (original) format */
 
+// block size
+#define EXT2_MIN_BLOCK_LOG_SIZE		10	/* 1024 */
 #define BLOCKSIZE_DEFAULT 1024
+
 #define BLOCKS_PER_GROUP  8192
 #define INODES_PER_GROUP  8192
 int blocksize = BLOCKSIZE_DEFAULT;
@@ -189,6 +198,7 @@ int inoblk = (BLOCKSIZE_DEFAULT / INODE_BLOCKSIZE);
 #define EXT2_ACL_DATA_INO    4     // ACL inode
 #define EXT2_BOOT_LOADER_INO 5     // Boot loader inode
 #define EXT2_UNDEL_DIR_INO   6     // Undelete directory inode
+#define EXT2_RESIZE_INO      7     // Reserved group descriptors inode
 #define EXT2_FIRST_INO       11    // First non reserved inode
 
 // magic number for ext2
@@ -198,8 +208,12 @@ int inoblk = (BLOCKSIZE_DEFAULT / INODE_BLOCKSIZE);
 unsigned int ext2_feature_incompat = 0;
 unsigned int ext2_feature_ro_compat = 0;
 
+// ext2 compatible features
+#define EXT2_FEATURE_COMPAT_RESIZE_INODE	0x0010
+
 // ext2 read-only features
 #define EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER     0x0001
+#define EXT2_FEATURE_RO_COMPAT_LARGE_FILE	    0x0002
 
 // ext2 incompatible feature filetype
 #define EXT2_FEATURE_INCOMPAT_FILETYPE     0x0002
@@ -296,9 +310,16 @@ unsigned int ext2_feature_ro_compat = 0;
 #define GRP_BBM_OFFSET(fs,blk) \
 	( (blk) - GRP_GROUP_OF_BLOCK((fs),(blk))*(fs)->sb.s_blocks_per_group )
 
+// Gives block size of the filesystem
+#define EXT2_BLOCK_SIZE(fs)	(BLOCKSIZE_DEFAULT << (fs)->sb.s_log_block_size)
+
+// Gives number of addresses which can be stored in one filesystem block
+#define EXT2_ADDR_PER_BLOCK(fs)	(EXT2_BLOCK_SIZE(fs) / sizeof(uint32))
+
+// Given data blocks count get the iblocks field value of inode
+#define EXT2FS_DBLK_TO_IBLK(val) ( val * (blocksize/512) )
 
 // used types
-
 typedef signed char int8;
 typedef unsigned char uint8;
 typedef signed short int16;
@@ -502,7 +523,10 @@ swab32(uint32 val)
 	utdecl32(s_uuid,4)             /* Volume ID */ \
 	utdecl32(s_volume_name,4)      /* Volume name */ \
 	utdecl32(s_last_mounted,16)    /* Last mounted directory path */ \
-	udecl32(s_algo_bitmap)         /* Compression algorithm used */
+	udecl32(s_algo_bitmap)         /* Compression algorithm used */ \
+	udecl8(s_prealloc_blocks)      /* Nr of blocks to try to preallocate */ \
+	udecl8(s_prealloc_dir_blocks)  /* Nr to preallocate for dirs */ \
+	udecl16(s_reserved_gdt_blocks) /* Per group table for online growth */
 
 #define groupdescriptor_decl \
 	udecl32(bg_block_bitmap)       /* Block number of the block bitmap */ \
@@ -2049,13 +2073,148 @@ static unsigned int list_backups(filesystem *fs, unsigned int *three,
 	return ret;
 }
 
+/*
+ * This code assumes that the reserved blocks have already been marked in-use
+ * during ext2fs_initialize(), so that they are not allocated for other
+ * uses before we can add them to the resize inode (which has to come
+ * after the creation of the inode table).
+ */
+
+void ext2fs_create_resize_inode(filesystem *fs)
+{
+	inode	*resize_inode;
+	uint32			*dindir_buf, *gdt_buf;
+	unsigned long long	inode_size;
+	uint32			apb, dindir_blk, rsv_off, gdt_off, gdt_blk;
+	int			dindir_dirty = 0, inode_dirty = 0;
+	uint32      desc_count, desc_blocks, inode_tbl_blocks, inodes_per_grp;
+
+	resize_inode = get_nod(fs, EXT2_RESIZE_INO);
+
+	apb = (int) EXT2_ADDR_PER_BLOCK(fs);
+	desc_count = (fs->sb.s_blocks_count - fs->sb.s_first_data_block + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
+	desc_blocks = rndup(desc_count*sizeof(groupdescriptor), blocksize)/blocksize;
+
+	dindir_blk = alloc_blk(fs, EXT2_RESIZE_INO);
+	dindir_buf = (uint32*)((uint8*)fs + (dindir_blk*blocksize));
+
+	resize_inode->i_mode = FM_IFREG | 0600;
+	resize_inode->i_links_count = 1;
+	resize_inode->i_block[EXT2_DIND_BLOCK] = dindir_blk;
+	resize_inode->i_blocks = EXT2FS_DBLK_TO_IBLK(1);
+	memset(dindir_buf, 0, blocksize);
+#ifdef RES_GDT_DEBUG
+		printf("allocated GDT dindir %u\n", dindir_blk);
+#endif
+	dindir_dirty = inode_dirty = 1;
+	inode_size = apb*apb + apb + EXT2_NDIR_BLOCKS + 1; //getting inode size in blocks
+	inode_size *= blocksize;
+	resize_inode->i_size = inode_size & 0xFFFFFFFF;
+	resize_inode->i_dir_acl = (inode_size >> 32) & 0xFFFFFFFF;
+	if(resize_inode->i_dir_acl) {
+		fs->sb.s_feature_ro_compat |=
+			EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
+	}
+	resize_inode->i_ctime = fs->sb.s_lastcheck;
+
+	for (rsv_off = 0, gdt_off = desc_blocks,
+	     gdt_blk = fs->sb.s_first_data_block + 1 + desc_blocks;
+	     rsv_off < fs->sb.s_reserved_gdt_blocks;
+	     rsv_off++, gdt_off++, gdt_blk++) {
+		unsigned int three = 1, five = 5, seven = 7;
+		unsigned int grp, last = 0;
+		int gdt_dirty = 0;
+
+		gdt_off %= apb;
+		if (!dindir_buf[gdt_off]) {
+			gdt_dirty = dindir_dirty = inode_dirty = 1;
+			gdt_buf = (uint32*)((uint8*)fs + (gdt_blk*blocksize));
+			dindir_buf[gdt_off] = gdt_blk;
+			resize_inode->i_blocks += EXT2FS_DBLK_TO_IBLK(1);
+#ifdef RES_GDT_DEBUG
+			printf("added primary GDT block %u at %u[%u]\n",
+			       gdt_blk, dindir_blk, gdt_off);
+#endif
+		}
+		else {
+			error_msg_and_die("bad primary GDT %u != %u at %u[%u]\n",
+			       dindir_buf[gdt_off], gdt_blk,dindir_blk,gdt_off);
+		}
+
+		while ((grp = list_backups(fs, &three, &five, &seven)) < desc_count) {
+			uint32 expect = gdt_blk + grp * fs->sb.s_blocks_per_group;
+
+			if (!gdt_buf[last]) {
+#ifdef RES_GDT_DEBUG
+				printf("added backup GDT %u grp %u@%u[%u]\n",
+				       expect, grp, gdt_blk, last);
+#endif
+				gdt_buf[last] = expect;
+				resize_inode->i_blocks += EXT2FS_DBLK_TO_IBLK(1);
+				gdt_dirty = inode_dirty = 1;
+			} else if (gdt_buf[last] != expect) {
+				error_msg_and_die("bad backup GDT %u != %u at %u[%u]\n",
+				       gdt_buf[last], expect, gdt_blk, last);
+			}
+			last++;
+		}
+#ifdef RES_GDT_DEBUG
+	printf("inode.i_blocks = %u, i_size = %u\n", resize_inode->i_blocks,
+	       resize_inode->i_size);
+#endif
+	}
+}
+
+
+/*
+ * This is an efficient, overflow safe way of calculating ceil((1.0 * a) / b)
+ */
+inline unsigned int ext2fs_div_ceil(unsigned int a, unsigned int b)
+{
+	if (!a)
+		return 0;
+	return ((a - 1) / b) + 1;
+}
+
+
+void enable_online_resize(filesystem *fs, unsigned long long max_online_resize) {
+
+	unsigned long bpg;
+	unsigned int gdpb;
+	unsigned long group_desc_count;
+	unsigned long rsv_groups;
+	int rsv_gdb;
+	unsigned long desc_blocks;
+	if(max_online_resize <= fs->sb.s_blocks_count) {
+		error_msg_and_die("Maximim resize limit should be greater than filesystem current size.");
+	}
+
+	bpg = fs->sb.s_blocks_per_group;
+	gdpb = blocksize/sizeof(groupdescriptor);
+	group_desc_count = ext2fs_div_ceil(fs->sb.s_blocks_count, bpg);
+	desc_blocks = (group_desc_count + gdpb - 1) / gdpb;
+	rsv_groups = ext2fs_div_ceil(max_online_resize, bpg);
+	rsv_gdb = ext2fs_div_ceil(rsv_groups, gdpb) - desc_blocks;
+	if (rsv_gdb > (int) EXT2_ADDR_PER_BLOCK(fs))
+		rsv_gdb = EXT2_ADDR_PER_BLOCK(fs);
+
+	if (rsv_gdb > 0) {
+		if (fs->sb.s_rev_level == EXT2_GOOD_OLD_REV) {
+			error_msg_and_die("On-line resizing not supported with revision 0 filesystems\n");
+		}
+		fs->sb.s_feature_compat |= EXT2_FEATURE_COMPAT_RESIZE_INODE;
+		fs->sb.s_reserved_gdt_blocks = rsv_gdb;
+	}
+}
+
+
 // initialize an empty filesystem
 // Special groups - Groups which contain copy of super block and group descriptor table
 // blocks i.e. blocks: 0,1,3,5,7,9,25... are special groups
 // Regular groups - Groups which don't have the copies of super block and group descriptor
 // table blocks i.e. blocks: 2,4,6,8,10,11.... are regular groups
 static filesystem *
-init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp)
+init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp, unsigned long long max_online_resize)
 {
 	uint32 i, three = 1, five = 5, seven = 7;
 	unsigned int backup_grp;
@@ -2105,8 +2264,27 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp
 	if (nbinodes_per_group < 16)
 		nbinodes_per_group = 16; //minimum number b'cos the first 10 are reserved
 
+	fs->sb.s_blocks_count = nbblocks;
+	fs->sb.s_blocks_per_group = nbblocks_per_group;
+	fs->sb.s_log_block_size = blocksize >> 11;
+
+	if (ext2_feature_incompat != 0) {
+		// Ext2 rev 1
+		fs->sb.s_rev_level = 1;
+		fs->sb.s_first_ino = EXT2_FIRST_INO;
+		fs->sb.s_inode_size = INODE_SIZE;
+		fs->sb.s_block_group_nr = 0;
+		fs->sb.s_feature_incompat = ext2_feature_incompat;
+	}
+
+	if(max_online_resize) {
+		enable_online_resize(fs, max_online_resize>>(EXT2_MIN_BLOCK_LOG_SIZE + fs->sb.s_log_block_size));
+	}
+
 	gdsz = rndup(nbgroups*sizeof(groupdescriptor),blocksize)/blocksize;
+	gdsz += fs->sb.s_reserved_gdt_blocks;
 	itblsz = nbinodes_per_group * sizeof(inode)/blocksize;
+
 	overhead_per_regular_group = 2 /*bbm,ibm*/ + itblsz;
 	overhead_per_special_group = 3 /*sb,bbm,ibm*/ + gdsz + itblsz;
 	if((uint32)nbblocks - 1 < (overhead_per_special_group * nbspecial_groups +
@@ -2123,14 +2301,11 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp
 
 	// create the superblock for an empty filesystem
 	fs->sb.s_inodes_count = nbinodes_per_group * nbgroups;
-	fs->sb.s_blocks_count = nbblocks;
 	fs->sb.s_r_blocks_count = nbresrvd;
 	fs->sb.s_free_blocks_count = free_blocks;
 	fs->sb.s_free_inodes_count = fs->sb.s_inodes_count - EXT2_FIRST_INO + 1;
 	fs->sb.s_first_data_block = first_block;
-	fs->sb.s_log_block_size = blocksize >> 11;
 	fs->sb.s_log_frag_size = blocksize >> 11;
-	fs->sb.s_blocks_per_group = nbblocks_per_group;
 	fs->sb.s_frags_per_group = nbblocks_per_group;
 	fs->sb.s_inodes_per_group = nbinodes_per_group;
 	fs->sb.s_wtime = fs_timestamp;
@@ -2298,6 +2473,10 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp
 		get_nod(fs, nod)->i_size = fs->sb.s_r_blocks_count * blocksize;
 	}
 	free_workblk(b);
+
+	if (fs->sb.s_feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE) {
+		ext2fs_create_resize_inode(fs);
+	}
 
 	// administrative info
 	fs->sb.s_state = 1;
@@ -2677,17 +2856,18 @@ showhelp(void)
 	"  -i, --bytes-per-inode <bytes per inode>\n"
 	"  -N, --number-of-inodes <number of inodes>\n"
 	"  -m, --reserved-percentage <percentage of blocks to reserve>\n"
-	"  -g, --block-map <path>     Generate a block map file for this path.\n"
-	"  -e, --fill-value <value>   Fill unallocated blocks with value.\n"
-	"  -z, --allow-holes          Allow files with holes.\n"
-	"  -f, --faketime             Set filesystem timestamps to 0 (for testing).\n"
-	"  -q, --squash               Same as \"-U -P\".\n"
-	"  -U, --squash-uids          Squash owners making all files be owned by root.\n"
-	"  -P, --squash-perms         Squash permissions on all files.\n"
-	"  -a, --fix-android-stats    Fix-up file stats (user, perms, ...)\n"
-	"  -s, --block-size <bytes>   Block size 1024/2048/4096 (default 1024).\n"
-	"  -t, --dir-filetype         File type in directory entry (default no).\n"
-	"  -S, --sparse_super         Create a filesystem with fewer superblock backup copies\n"
+	"  -g, --block-map <path>     		Generate a block map file for this path.\n"
+	"  -e, --fill-value <value>   		Fill unallocated blocks with value.\n"
+	"  -z, --allow-holes          		Allow files with holes.\n"
+	"  -f, --faketime             		Set filesystem timestamps to 0 (for testing).\n"
+	"  -q, --squash               		Same as \"-U -P\".\n"
+	"  -U, --squash-uids          		Squash owners making all files be owned by root.\n"
+	"  -P, --squash-perms         		Squash permissions on all files.\n"
+	"  -a, --fix-android-stats    		Fix-up file stats (user, perms, ...)\n"
+	"  -s, --block-size <bytes>   		Block size 1024/2048/4096 (default 1024).\n"
+	"  -t, --dir-filetype         		File type in directory entry (default no).\n"
+	"  -S, --sparse_super         		Create a filesystem with fewer superblock backup copies\n"
+	"  -R, --max_online_resize <size>	Maximum size to which filesystem can be resized when it in mounted\n"
 	"  -h, --help\n"
 	"  -V, --version\n"
 	"  -v, --verbose\n\n"
@@ -2723,6 +2903,7 @@ main(int argc, char **argv)
 	int squash_uids = 0;
 	int squash_perms = 0;
 	int fix_android_stats = 0;
+	unsigned long long max_online_resize = 0;
 	uint16 endian = 1;
 	int bigendian = !*(char*)&endian;
 	filesystem *fs;
@@ -2750,6 +2931,7 @@ main(int argc, char **argv)
 	  { "block-size",       required_argument,	NULL, 's' },
 	  { "dir-filetype",	no_argument,		NULL, 't' },
 	  { "sparse_super",	no_argument,		NULL, 'S' },
+	  { "max_online_resize",	required_argument,		NULL, 'R' },
 	  { "help",		no_argument,		NULL, 'h' },
 	  { "version",		no_argument,		NULL, 'V' },
 	  { "verbose",		no_argument,		NULL, 'v' },
@@ -2758,11 +2940,11 @@ main(int argc, char **argv)
 
 	app_name = argv[0];
 
-	while((c = getopt_long(argc, argv, "x:d:D:b:i:N:m:g:e:zfqUPas:tShVv", longopts, NULL)) != EOF) {
+	while((c = getopt_long(argc, argv, "x:d:D:b:i:N:m:g:e:zfqUPas:tSR:hVv", longopts, NULL)) != EOF) {
 #else
 	app_name = argv[0];
 
-	while((c = getopt(argc, argv,      "x:d:D:b:i:N:m:g:e:zfqUPas:tShVv")) != EOF) {
+	while((c = getopt(argc, argv,      "x:d:D:b:i:N:m:g:e:zfqUPas:tSR:hVv")) != EOF) {
 #endif /* HAVE_GETOPT_LONG */
 		switch(c)
 		{
@@ -2825,6 +3007,9 @@ main(int argc, char **argv)
 				break;
 			case 'S':
 				ext2_feature_ro_compat |= EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER;
+				break;
+			case 'R':
+				max_online_resize = SI_atof(optarg);
 				break;
 			case 'h':
 				showhelp();
@@ -2895,7 +3080,7 @@ main(int argc, char **argv)
 		}
 		if(fs_timestamp == -1)
 			fs_timestamp = time(NULL);
-		fs = init_fs(nbblocks, nbinodes, nbresrvd, holes, fs_timestamp);
+		fs = init_fs(nbblocks, nbinodes, nbresrvd, holes, fs_timestamp, max_online_resize);
 	}
 	
 	populate_fs(fs, dopt, didx, squash_uids, squash_perms, fix_android_stats, fs_timestamp, NULL);
