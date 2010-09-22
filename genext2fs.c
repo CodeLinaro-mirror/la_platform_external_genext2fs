@@ -57,6 +57,9 @@
 // 	23 Jun 2010	Added support for filetype info in      dng@quicinc.com
 // 			directory entries (option -t)
 // 			Copyright (c) 2010, Code Aurora Forum. All rights reserved.
+// 	22 Sep 2010	Added sparse_super feature              manasa@quicinc.com
+// 			(option -S)
+// 			Copyright (c) 2010, Code Aurora Forum. All rights reserved.
 
 
 #include <config.h>
@@ -193,6 +196,10 @@ int inoblk = (BLOCKSIZE_DEFAULT / INODE_BLOCKSIZE);
 #define EXT2_MAGIC_NUMBER  0xEF53
 
 unsigned int ext2_feature_incompat = 0;
+unsigned int ext2_feature_ro_compat = 0;
+
+// ext2 read-only features
+#define EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER     0x0001
 
 // ext2 incompatible feature filetype
 #define EXT2_FEATURE_INCOMPAT_FILETYPE     0x0002
@@ -2006,17 +2013,60 @@ swap_badfs(filesystem *fs)
 	}
 }
 
+/*
+ * Iterate through the groups which hold BACKUP superblock/GDT copies in an
+ * ext3 filesystem.  The counters should be initialized to 1, 5, and 7 before
+ * calling this for the first time.  In a sparse filesystem it will be the
+ * sequence of powers of 3, 5, and 7: 1, 3, 5, 7, 9, 25, 27, 49, 81, ...
+ * For a non-sparse filesystem it will be every group: 1, 2, 3, 4, ...
+ */
+static unsigned int list_backups(filesystem *fs, unsigned int *three,
+				 unsigned int *five, unsigned int *seven)
+{
+	unsigned int *min = three;
+	int mult = 3;
+	unsigned int ret;
+
+	if (!(fs->sb.s_feature_ro_compat &
+	      EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER)) {
+		ret = *min;
+		*min += 1;
+		return ret;
+	}
+
+	if (*five < *min) {
+		min = five;
+		mult = 5;
+	}
+	if (*seven < *min) {
+		min = seven;
+		mult = 7;
+	}
+
+	ret = *min;
+	*min *= mult;
+
+	return ret;
+}
+
 // initialize an empty filesystem
+// Special groups - Groups which contain copy of super block and group descriptor table
+// blocks i.e. blocks: 0,1,3,5,7,9,25... are special groups
+// Regular groups - Groups which don't have the copies of super block and group descriptor
+// table blocks i.e. blocks: 2,4,6,8,10,11.... are regular groups
 static filesystem *
 init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp)
 {
-	uint32 i;
+	uint32 i, three = 1, five = 5, seven = 7;
+	unsigned int backup_grp;
 	filesystem *fs;
 	directory *d;
 	uint8 * b;
 	uint32 nod, first_block;
-	uint32 nbgroups,nbinodes_per_group,overhead_per_group,free_blocks,
-		free_blocks_per_group,nbblocks_per_group,min_nbgroups;
+	uint32 nbgroups, nbspecial_groups, nbinodes_per_group, overhead_per_regular_group,
+		overhead_per_special_group, free_blocks, free_blocks_per_special_group,
+		free_blocks_per_regular_group, nbblocks_per_group,
+		min_nbgroups,next_special_group;
 	uint32 gdsz,itblsz,bbmpos,ibmpos,itblpos;
 	uint32 j;
 	uint8 *bbm,*ibm;
@@ -2029,6 +2079,11 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp
 	if(nbblocks < 8)
 		error_msg_and_die("too few blocks. Note: options have changed, see --help or the man page.");
 
+	if(!(fs = (filesystem*)calloc(nbblocks, blocksize)))
+		error_msg_and_die("not enough memory for filesystem");
+
+	fs->sb.s_feature_ro_compat |= ext2_feature_ro_compat;
+
 	/* nbinodes is the total number of inodes in the system.
 	 * a block group can have no more than 8192 inodes.
 	 */
@@ -2040,6 +2095,10 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp
 	first_block = (blocksize == 1024);
 	nbgroups = (nbblocks - first_block + BLOCKS_PER_GROUP - 1) / BLOCKS_PER_GROUP;
 	if(nbgroups < min_nbgroups) nbgroups = min_nbgroups;
+	nbspecial_groups = 1;
+	while(list_backups(fs, &three, &five, &seven) < nbgroups) {
+		nbspecial_groups ++;
+	}
 	nbblocks_per_group = rndup((nbblocks - first_block + nbgroups - 1)/nbgroups, 8);
 	nbinodes_per_group = rndup((nbinodes + nbgroups - 1)/nbgroups,
 						(blocksize/sizeof(inode)));
@@ -2048,14 +2107,17 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp
 
 	gdsz = rndup(nbgroups*sizeof(groupdescriptor),blocksize)/blocksize;
 	itblsz = nbinodes_per_group * sizeof(inode)/blocksize;
-	overhead_per_group = 3 /*sb,bbm,ibm*/ + gdsz + itblsz;
-	if((uint32)nbblocks - 1 < overhead_per_group * nbgroups)
-		error_msg_and_die("too much overhead, try fewer inodes or more blocks. Note: options have changed, see --help or the man page.");
-	free_blocks = nbblocks - overhead_per_group*nbgroups - ((blocksize == 1024) ? 1 /*boot block*/ : 0 /* 1K offset  merged with superblock */);
-	free_blocks_per_group = nbblocks_per_group - overhead_per_group;
-
-	if(!(fs = (filesystem*)calloc(nbblocks, blocksize)))
-		error_msg_and_die("not enough memory for filesystem");
+	overhead_per_regular_group = 2 /*bbm,ibm*/ + itblsz;
+	overhead_per_special_group = 3 /*sb,bbm,ibm*/ + gdsz + itblsz;
+	if((uint32)nbblocks - 1 < (overhead_per_special_group * nbspecial_groups +
+	(overhead_per_regular_group * (nbgroups - nbspecial_groups))))
+		error_msg_and_die("too much overhead, try fewer inodes or more blocks. \
+                            Note: options have changed, see --help or the man page.");
+	free_blocks = nbblocks - overhead_per_regular_group*(nbgroups - nbspecial_groups)
+                  - overhead_per_special_group*nbspecial_groups - ((blocksize == 1024)
+                  ? 1 /*boot block*/ : 0 /* 1K offset  merged with superblock */);
+	free_blocks_per_regular_group = nbblocks_per_group - overhead_per_regular_group;
+	free_blocks_per_special_group = nbblocks_per_group - overhead_per_special_group;
 
 	fsgd = (groupdescriptor*)((uint8 *)fs + (((blocksize == 1024) ? 2 : 1) * blocksize));
 
@@ -2084,42 +2146,96 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp
 		fs->sb.s_feature_incompat = ext2_feature_incompat;
 	}
 
+	//Setting variables values which will be used to find back-up blocks
+	next_special_group = 0;
+	three = 1, five = 5, seven = 7;
+
 	// set up groupdescriptors
 	for(i=0, bbmpos=gdsz+((blocksize == 1024) ? 2 : 1), ibmpos=bbmpos+1, itblpos=ibmpos+1;
 		i<nbgroups;
-		i++, bbmpos+=nbblocks_per_group, ibmpos+=nbblocks_per_group, itblpos+=nbblocks_per_group)
-	{
-		if(free_blocks > free_blocks_per_group) {
-			fsgd[i].bg_free_blocks_count = free_blocks_per_group;
-			free_blocks -= free_blocks_per_group;
-		} else {
-			fsgd[i].bg_free_blocks_count = free_blocks;
-			free_blocks = 0; // this is the last block group
+		i++, bbmpos+=nbblocks_per_group, ibmpos+=nbblocks_per_group, itblpos+=nbblocks_per_group) {
+
+		if (i != next_special_group) {
+			if(free_blocks > free_blocks_per_regular_group) {
+				fsgd[i].bg_free_blocks_count = free_blocks_per_regular_group;
+				free_blocks -= free_blocks_per_regular_group;
+			} else {
+				fsgd[i].bg_free_blocks_count = free_blocks;
+				free_blocks = 0; // this is the last block group
+			}
+			fsgd[i].bg_block_bitmap = bbmpos - gdsz - 1 /*sb*/;
+			fsgd[i].bg_inode_bitmap = ibmpos - gdsz - 1 /*sb*/;
+			fsgd[i].bg_inode_table = itblpos - gdsz - 1 /*sb*/;
 		}
+		else {
+			if(free_blocks > free_blocks_per_special_group) {
+				fsgd[i].bg_free_blocks_count = free_blocks_per_special_group;
+				free_blocks -= free_blocks_per_special_group;
+		    } else {
+				fsgd[i].bg_free_blocks_count = free_blocks;
+				free_blocks = 0; // this is the last block group
+			}
+			fsgd[i].bg_block_bitmap = bbmpos;
+			fsgd[i].bg_inode_bitmap = ibmpos;
+			fsgd[i].bg_inode_table = itblpos;
+			next_special_group = list_backups(fs, &three, &five, &seven);
+		}
+
 		if(i)
 			fsgd[i].bg_free_inodes_count = nbinodes_per_group;
 		else
 			fsgd[i].bg_free_inodes_count = nbinodes_per_group -
 							EXT2_FIRST_INO + 2;
 		fsgd[i].bg_used_dirs_count = 0;
-		fsgd[i].bg_block_bitmap = bbmpos;
-		fsgd[i].bg_inode_bitmap = ibmpos;
-		fsgd[i].bg_inode_table = itblpos;
 	}
 
+	//Setting variables values which will be used to find back-up blocks
+	three = 1, five = 5, seven = 7;
+	//Filling backups
+	while ((backup_grp = list_backups(fs, &three, &five, &seven)) < nbgroups) {
+
+		void *primary_sb = (uint8*)fs + 1024;
+		void *backup_sb = (uint8*)fs + backup_grp * nbblocks_per_group * blocksize
+							+ fs->sb.s_first_data_block;
+		memcpy(backup_sb, primary_sb, sizeof(superblock));
+
+		void *primary_grp_desc_blocks = (uint8*)fs + (((blocksize == 1024)
+        						? 2 : 1) * blocksize);
+		void *backup_grp_desc_blocks = (uint8*)primary_grp_desc_blocks + backup_grp
+        						* nbblocks_per_group * blocksize;
+		memcpy(backup_grp_desc_blocks, primary_grp_desc_blocks,
+        		sizeof(groupdescriptor)*nbgroups);
+	}
+
+	//Setting variables values which will be used to find back-up blocks
+	next_special_group = 0;
+	three = 1, five = 5, seven = 7;
 	/* Mark non-filesystem blocks and inodes as allocated */
 	/* Mark system blocks and inodes as allocated         */
 	for(i = 0; i<nbgroups;i++) {
-
-		/* Block bitmap */
-		bbm = get_blk(fs,fsgd[i].bg_block_bitmap);	
-		//non-filesystem blocks
-		for(j = fsgd[i].bg_free_blocks_count
-		        + overhead_per_group + 1; j <= blocksize * 8; j++)
-			allocate(bbm, j); 
-		//system blocks
-		for(j = 1; j <= overhead_per_group; j++)
-			allocate(bbm, j); 
+		if(i != next_special_group) {
+			/* Block bitmap */
+			bbm = get_blk(fs,fsgd[i].bg_block_bitmap);
+			//non-filesystem blocks
+			for(j = fsgd[i].bg_free_blocks_count
+				+ overhead_per_regular_group + 1; j <= blocksize * 8; j++)
+				allocate(bbm, j);
+			//system blocks
+			for(j = 1; j <= overhead_per_regular_group; j++)
+				allocate(bbm, j);
+		}
+		else {
+			/* Block bitmap */
+			bbm = get_blk(fs,fsgd[i].bg_block_bitmap);
+			//non-filesystem blocks
+			for(j = fsgd[i].bg_free_blocks_count
+				+ overhead_per_special_group + 1; j <= blocksize * 8; j++)
+				allocate(bbm, j);
+			//system blocks
+			for(j = 1; j <= overhead_per_special_group; j++)
+				allocate(bbm, j);
+			next_special_group = list_backups(fs, &three, &five, &seven);
+		}
 
 		/* Inode bitmap */
 		ibm = get_blk(fs,fsgd[i].bg_inode_bitmap);	
@@ -2571,6 +2687,7 @@ showhelp(void)
 	"  -a, --fix-android-stats    Fix-up file stats (user, perms, ...)\n"
 	"  -s, --block-size <bytes>   Block size 1024/2048/4096 (default 1024).\n"
 	"  -t, --dir-filetype         File type in directory entry (default no).\n"
+	"  -S, --sparse_super         Create a filesystem with fewer superblock backup copies\n"
 	"  -h, --help\n"
 	"  -V, --version\n"
 	"  -v, --verbose\n\n"
@@ -2632,6 +2749,7 @@ main(int argc, char **argv)
 	  { "fix-android-stats",no_argument,		NULL, 'a' },
 	  { "block-size",       required_argument,	NULL, 's' },
 	  { "dir-filetype",	no_argument,		NULL, 't' },
+	  { "sparse_super",	no_argument,		NULL, 'S' },
 	  { "help",		no_argument,		NULL, 'h' },
 	  { "version",		no_argument,		NULL, 'V' },
 	  { "verbose",		no_argument,		NULL, 'v' },
@@ -2640,11 +2758,11 @@ main(int argc, char **argv)
 
 	app_name = argv[0];
 
-	while((c = getopt_long(argc, argv, "x:d:D:b:i:N:m:g:e:zfqUPas:thVv", longopts, NULL)) != EOF) {
+	while((c = getopt_long(argc, argv, "x:d:D:b:i:N:m:g:e:zfqUPas:tShVv", longopts, NULL)) != EOF) {
 #else
 	app_name = argv[0];
 
-	while((c = getopt(argc, argv,      "x:d:D:b:i:N:m:g:e:zfqUPas:thVv")) != EOF) {
+	while((c = getopt(argc, argv,      "x:d:D:b:i:N:m:g:e:zfqUPas:tShVv")) != EOF) {
 #endif /* HAVE_GETOPT_LONG */
 		switch(c)
 		{
@@ -2704,6 +2822,9 @@ main(int argc, char **argv)
 				break;
 			case 't':
 				ext2_feature_incompat |= EXT2_FEATURE_INCOMPAT_FILETYPE;
+				break;
+			case 'S':
+				ext2_feature_ro_compat |= EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER;
 				break;
 			case 'h':
 				showhelp();
