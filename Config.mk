@@ -25,6 +25,6 @@ define build-userimage-ext2-target
 		$(hide) $(TUNE2FS) -L $(strip $(3)) $(2))
 	$(if $(strip $(4)),\
 		$(hide) $(TUNE2FS) -j $(2))
-	$(TUNE2FS) -C 1 $(2)
-	$(E2FSCK) -fy $(2) ; [ $$? -lt 4 ]
+	$(TUNE2FS) -C 1 -o journal_data_writeback -O extents,uninit_bg,dir_index $(2)
+	$(E2FSCK) -fyDC0 $(2) ; [ $$? -lt 4 ]
 endef
