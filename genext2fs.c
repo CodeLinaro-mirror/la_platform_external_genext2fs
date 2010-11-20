@@ -2312,15 +2312,6 @@ init_fs(int nbblocks, int nbinodes, int nbresrvd, int holes, uint32 fs_timestamp
 	fs->sb.s_magic = EXT2_MAGIC_NUMBER;
 	fs->sb.s_lastcheck = fs_timestamp;
 
-	if (ext2_feature_incompat != 0) {
-		// Ext2 rev 1
-		fs->sb.s_rev_level = 1;
-		fs->sb.s_first_ino = EXT2_FIRST_INO;
-		fs->sb.s_inode_size = INODE_SIZE;
-		fs->sb.s_block_group_nr = 0;
-		fs->sb.s_feature_incompat = ext2_feature_incompat;
-	}
-
 	//Setting variables values which will be used to find back-up blocks
 	next_special_group = 0;
 	three = 1, five = 5, seven = 7;
